@@ -6,6 +6,11 @@ interface IDocument {
   path: string;
   extractedText: string;
   status: "Processing" | "Ready" | "Failed";
+  attempts: number;
+  lockedAt: Date | null;
+  nextAttemptAt: Date | null;
+  processingError: string | null;
+  processedAt: Date | null;
 }
 const documentSchema = new mongoose.Schema<IDocument>(
   {
@@ -25,7 +30,26 @@ const documentSchema = new mongoose.Schema<IDocument>(
       enum: ["Processing", "Ready", "Failed"],
       default: "Processing",
     },
+    attempts: { type: Number, default: 0 },
+    lockedAt: { type: Date, default: null },
+    nextAttemptAt: { type: Date, default: null },
+    processingError: { type: String, default: null },
+    processedAt: { type: Date, default: null },
   },
-  { timestamps: true },
+  {
+    timestamps: true,
+    toJSON: {
+      transform: (_doc, ret) => {
+        const serialized = ret as unknown as Record<string, unknown>;
+        delete serialized.lockedAt;
+        delete serialized.attempts;
+        delete serialized.nextAttemptAt;
+        delete serialized.processingError;
+        delete serialized.processedAt;
+        return ret;
+      },
+    },
+  },
 );
+documentSchema.index({ status: 1, lockedAt: 1, createdAt: 1 });
 export const Document = mongoose.model<IDocument>("Document", documentSchema);

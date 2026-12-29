@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { protect } from "../middleWares/authMiddleware.js";
 import { upload } from "../middleWares/upload.js";
-import { createDocument } from "../Controllers/DocumentController.js";
+import { createDocument } from "../Controllers/documentController.js";
 
 const router = Router();
 router.post("/upload/", protect, upload, createDocument);

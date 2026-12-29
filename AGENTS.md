@@ -25,12 +25,14 @@ This repo is currently an **early-stage backend only**. Most of the RAG/chat pip
 - User login (`POST /api/v1/users/login`): email/password lookup, `password` is `select: false` and must be explicitly selected (`.select("+password")`)
 - `protect` middleware: requires `Authorization: Bearer <jwt>`, verifies JWT, loads user by `payload.id` onto `req.user`, rejects missing user
 - `GET /api/v1/users/me` (protected): returns `req.user`
-- Document upload+extraction (`POST /api/v1/upload/`, protected, multipart field `file`): saves file to `uploads/` (relative to cwd, gitignored), creates `Document` with `user`, `title` (body `title` or filename before first dot), `originalName`, `path`, then synchronously extracts text, sets status `"Ready"` (or `"Failed"` if extracted text is empty), saves and returns document
+- Document upload (`POST /api/v1/upload/`, protected, multipart field `file`): saves file to the absolute `UPLOAD_DIR` (`uploads/` under cwd by default, gitignored), creates `Document` owned by `req.user` with `title` (body `title` or filename before first dot), `originalName`, absolute `path`, `status: "Processing"`, returns document immediately without extracting text
+- Background document worker (`src/worker.ts` + `src/services/documentProcessor.ts`, run separately via `npm run worker:dev` / `npm run worker`): polls MongoDB for `Processing` documents, atomically claims one via `lockedAt`/`attempts`, extracts text, sets `Ready` + `extractedText` on success; permanent failures (`FILE_MISSING`, `EMPTY_EXTRACTED_TEXT`, `UNSUPPORTED_FILE_TYPE`) go straight to `Failed`, transient failures retry with `nextAttemptAt` backoff up to `MAX_PROCESSING_ATTEMPTS`; stale locks expire after `PROCESSING_LOCK_MS`; internal job fields hidden from JSON responses; SIGINT/SIGTERM finish current job then disconnect Mongoose
 - `AppError` + `catchAsync` + `errorHandler` pattern; Express 5 catch-all `/{*any}` returns 404 `AppError`; unknown errors return generic 500
-- Mongoose models: `User` (userName, email unique lowercase, password, timestamps), `Document` (user ref, title, originalName, path, extractedText, status enum `Processing|Ready|Failed`, timestamps), `Chunk` (document ref, text, embedding `number[]`, chunkIndex, timestamps)
+- Mongoose models: `User` (userName, email unique lowercase, password, timestamps), `Document` (user ref, title, originalName, path, extractedText, status enum `Processing|Ready|Failed`, job fields `attempts`, `lockedAt`, `nextAttemptAt`, `processingError`, `processedAt`, timestamps), `Chunk` (document ref, text, embedding `number[]`, chunkIndex, timestamps)
 
 ### Partially implemented / incomplete
-- Text extraction supports only `.pdf` (via `new PDFParse({ url })` -> `getText()` -> `destroy()`) and `.docx`; `.doc` passes upload filter but extraction throws `failed processing the file` (and leaves a `Processing` Document + stored file)
+- Text extraction supports only `.pdf` (via `new PDFParse({ url })` -> `getText()` -> `destroy()`) and `.docx`; `.doc` passes upload filter but the worker marks it `Failed` (`UNSUPPORTED_FILE_TYPE`). Failed documents are not deleted from disk automatically
+- No document status/read endpoint yet: clients only see `Processing` in the upload response and cannot poll for completion
 - `Chunk` model is defined but never used anywhere (no chunking, embedding, or storage logic)
 - Auth user/document ownership: only `createDocument` sets `user`; there are no document read/list/delete routes and no query yet enforces ownership
 - Login response nests user under `data.returnedUser`; signup returns `data.user` (inconsistent)
@@ -47,6 +49,7 @@ This repo is currently an **early-stage backend only**. Most of the RAG/chat pip
 ## Architecture and relationships
 
 - Entrypoint `src/server.ts`: initializes Express, connects MongoDB, starts listening only after successful connection (`connectDB` exits process on failure), mounts routers, then 404 + error handler. Routes are registered outside the connect promise (synchronous mount, fine).
+- Worker entrypoint `src/worker.ts`: loads dotenv, connects MongoDB, polls for `Processing` documents, runs `failExhaustedDocuments()` + `processNextDocument()`, stops accepting new work on SIGINT/SIGTERM. Requires the worker process to be running separately from the API for documents to finish processing.
 - Route layout:
   - `/api/v1/users` -> `Routes/userRouter.ts` (signup, login, me)
   - `/api/v1` -> `Routes/documentRouter.ts` (upload at `POST /upload/`)
@@ -55,12 +58,15 @@ This repo is currently an **early-stage backend only**. Most of the RAG/chat pip
 - Request augmentation: `src/common/GlobalTypes/express.d.ts` adds optional `Express.Request.user`; controllers use `req.user!` after `protect`. `src/common/` holds request-body/JWT/controller types and global types.
 - `src/config/`: `env.ts` (required env validation, throws if missing), `db.ts` (mongoose connect).
 - `src/utils/`: `catchasync.ts`, `appError.ts`, `extractText.ts`.
+- `src/services/`: `documentProcessor.ts` (atomic claim/finalize/retry logic).
 
 ## Repository structure
 
 ```
 src/
-  server.ts              # app entrypoint, middleware, route mounting
+  server.ts              # API entrypoint, middleware, route mounting
+  worker.ts              # background document-processing worker entrypoint
+  services/              # documentProcessor.ts (claim/extract/finalize)
   config/                # env.ts, db.ts
   Controllers/           # authController.ts, documentController.ts
   Routes/                # userRouter.ts, documentRouter.ts
@@ -77,19 +83,20 @@ Note non-standard directory casing: `Controllers/`, `Routes/`, `middleWares/`.
 ## Commands and setup
 
 - `npm run dev` — `tsx watch src/server.ts`
-- `npm run build` — `tsc` -> `dist/` (needed before `npm start`, which runs `node dist/server.js`)
+- `npm run build` — `tsc` -> `dist/` (needed before `npm start`, which runs `node dist/server.js`, and `npm run worker`, which runs `node dist/worker.js`)
+- `npm run worker:dev` — run worker from TS with watch (`tsx watch src/worker.ts`)
 - `npx tsc --noEmit` — typecheck
 - No test/lint/format scripts exist; do not claim tests pass (none exist) or invent tooling without asking.
-- Copy `.env.example` to `.env`: `DB_CONNECTION_STRING`, `JWT_SECRET`, `JWT_EXPIRATION` required; `PORT` defaults to 3000. Server exits if MongoDB connection fails.
-- `uploads/` must exist relative to cwd (multer does not create it).
+- Copy `.env.example` to `.env`: `DB_CONNECTION_STRING`, `JWT_SECRET`, `JWT_EXPIRATION` required; `PORT` defaults to 3000. Worker tunables: `WORKER_POLL_INTERVAL_MS` (2000), `PROCESSING_LOCK_MS` (300000), `MAX_PROCESSING_ATTEMPTS` (3), `RETRY_BACKOFF_MS` (30000), `UPLOAD_DIR` (`uploads`, resolved to an absolute path shared by API and worker). Server exits if MongoDB connection fails.
+- `uploads/` is created automatically at API startup (multer module load); `UPLOAD_DIR` changes its absolute location.
 
 ## Conventions and gotchas
 
 - ESM + `module: nodenext` + `verbatimModuleSyntax`: every relative import uses a `.js` extension even from `.ts`, and type-only imports use `import type`.
 - Extra strict TS options: `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`.
-- Known case bug: `Routes/documentRouter.ts` imports `../Controllers/DocumentController.js`, but file is `documentController.ts`. Works on Windows only; fix when touching it.
+- Directory casing matters for imports: `documentRouter.ts` must import `../Controllers/documentController.js` (lowercase `d`) to match the actual file and pass `tsc`.
 - Upload filter (`middleWares/upload.ts`): field `file`, 10 MB limit, extension regex `/\.(pdf|docx?)$/i`, allowed MIME types `application/pdf`, DOCX MIME, `application/octet-stream`. Mismatch returns `AppError("INVALID_FILE_TYPE", 400)`.
-- Document extraction is synchronous inside the upload request (no job queue/background worker yet). Empty extracted text marks `Failed`; thrown extraction errors reject the request and leave the Document in `Processing`.
+- Document extraction runs in the worker (not the upload request). `extractText` (`utils/extractText.ts`) is the single extraction implementation (PDFParse `destroy()` in `finally`); the processor calls it after checking file readability using `resolveStoredFilePath` (`config/paths.ts`; absolute stored paths or legacy relative paths resolved under `uploadsDir`). Missing file -> `FILE_MISSING`, empty text -> `EMPTY_EXTRACTED_TEXT`, unsupported type -> `UNSUPPORTED_FILE_TYPE` (all permanent -> `Failed` immediately), other errors -> `EXTRACTION_FAILED` (retried with `nextAttemptAt` backoff until `MAX_PROCESSING_ATTEMPTS`, then `Failed`). Legacy `Processing` docs without `attempts` are claimable as attempts=0. Finalize updates are conditional on the claim's `lockedAt` to avoid stale-write races; exhausted docs whose final-attempt worker crashed are swept to `Failed` after lock expiry. `processingError`, `lockedAt`, `attempts`, `nextAttemptAt`, `processedAt` are stripped from document JSON via schema `toJSON`.
 - `AppError(message, statusCode)` sets `status` (`fail` for 4xx) and `isOperational`; `errorHandler` only formats `AppError` instances, everything else becomes generic 500.
 - Auth convention: JWT payload `{ id, userName }` (`common/jwtPayload.ts`); protected routes rely on `protect`; bcrypt pre-save hook skips rehashing if password unmodified.
 - Password field never returned in responses (stripped via destructuring / `select: false`).
